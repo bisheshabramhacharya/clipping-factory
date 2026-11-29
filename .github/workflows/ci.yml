@@ -47,6 +47,7 @@ jobs:
 
       - name: Synthetic fixture generates
         run: |
+          sudo apt-get update
           sudo apt-get install -y ffmpeg
           python3 evals/make_fixture.py --out evals/fixtures/synthetic-episode.mp4 --seconds 30 --scene-seconds 10
           ffprobe -v error -show_entries format=duration -of csv=p=0 evals/fixtures/synthetic-episode.mp4
