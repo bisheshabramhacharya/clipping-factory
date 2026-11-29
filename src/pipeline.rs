@@ -561,6 +561,7 @@ fn full_video_candidate(transcript: &Transcript, duration_ms: u64) -> Candidate 
         closing_quote: caption,
         selection_reason: "Full short video captioned without clipping.".into(),
         scores: Scores::default(),
+        selector_score: None,
     }
 }
 
@@ -2039,6 +2040,7 @@ mod tests {
                 context_dependency: 1,
                 slop_risk: 1,
             },
+            selector_score: None,
         }
     }
 
