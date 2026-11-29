@@ -48,7 +48,7 @@ Where a zoomed View places the face: the estimated eye height (face center minus
 _Avoid_: headroom rule, vertical tracking
 
 **Composite score**:
-The weighted sum of a Candidate's seven validator scores (self-contained ×2, payoff ×1.6, opening strength ×1.4, clarity ×1.2, tension/novelty, specificity, minus context-dependency and slop-risk), plus a duration nudge inside the Platform target's sweet-spot window (25–60s under Any). Surfaced on every Clip card and in the rejected list.
+The weighted sum of a Candidate's seven validator scores (self-contained ×2, payoff ×1.6, opening strength ×1.4, clarity ×1.2, tension/novelty, specificity, minus context-dependency and slop-risk), plus a duration nudge inside the Platform target's sweet-spot window (25–60s under Any). When the local ranker proposed every survivor, its own score (this rubric sum plus focus, energy, topic cohesion, title words, length tax and end quality) replaces the rubric sum, so the order and the shown number keep those signals. Surfaced on every Clip card and in the rejected list.
 _Avoid_: virality score, AI score
 
 **Scene guard**:

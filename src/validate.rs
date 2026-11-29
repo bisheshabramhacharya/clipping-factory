@@ -349,6 +349,16 @@ pub fn validate(
             Err(r) => rejected.push(r),
         }
     }
+    // The local ranker's score carries signals the rubric cannot see; rank by
+    // it when every survivor has one. A mixed list (some windows fell back to
+    // the local ranker) keeps the rubric measure, since the two scales differ.
+    if !passing.is_empty() && passing.iter().all(|v| v.candidate.selector_score.is_some()) {
+        for v in &mut passing {
+            let dur = v.candidate.end_ms - v.candidate.start_ms;
+            v.composite =
+                v.candidate.selector_score.unwrap_or_default() + duration_bonus(dur, platform);
+        }
+    }
     passing.sort_by(|a, b| {
         b.composite
             .partial_cmp(&a.composite)
@@ -392,13 +402,17 @@ pub fn validate(
 /// — Shorts cap 60 s; viral clips cluster under ~45 s). Ranking only: the
 /// accept bounds and the exception path never look at it.
 pub fn ranked_score(s: &Scores, duration_ms: u64, platform: Platform) -> f32 {
+    composite_score(s) + duration_bonus(duration_ms, platform)
+}
+
+/// The Platform sweet-spot nudge added to whichever score ranks the list.
+fn duration_bonus(duration_ms: u64, platform: Platform) -> f32 {
     let (sweet_min_ms, sweet_max_ms) = platform.sweet_spot_ms();
-    let duration_bonus = if (sweet_min_ms..=sweet_max_ms).contains(&duration_ms) {
+    if (sweet_min_ms..=sweet_max_ms).contains(&duration_ms) {
         0.75
     } else {
         0.0
-    };
-    composite_score(s) + duration_bonus
+    }
 }
 
 pub fn composite_score(s: &Scores) -> f32 {
@@ -571,6 +585,7 @@ mod tests {
             closing_quote: excerpt_tail(t, start, end, 5),
             selection_reason: "test".into(),
             scores,
+            selector_score: None,
         }
     }
 
@@ -855,6 +870,82 @@ mod tests {
             Platform::Generic,
         );
         assert_eq!(r.accepted.len(), 2, "reasons: {:?}", r.rejected);
+    }
+
+    fn with_selector_score(mut c: Candidate, score: f32) -> Candidate {
+        c.selector_score = Some(score);
+        c
+    }
+
+    #[test]
+    fn the_selector_score_sets_the_order_and_the_shown_score() {
+        // Same rubric for both: on the rubric alone they tie, and the order
+        // would come from list order. The selector's score must decide it.
+        let t = transcript(1500, 400);
+        let first_listed = with_selector_score(cand(&t, 10_000, 50_000, good_scores()), 40.0);
+        let stronger = with_selector_score(cand(&t, 200_000, 240_000, good_scores()), 52.5);
+        let r = validate(
+            vec![first_listed, stronger],
+            &t,
+            SRC,
+            "t".into(),
+            &[],
+            Platform::Generic,
+        );
+        assert_eq!(r.accepted.len(), 2);
+        assert!(r.accepted[0].candidate.start_ms > 100_000);
+        assert_eq!(r.accepted[0].rank, 1);
+        // The shown score is the selector's score plus the sweet-spot nudge.
+        assert!((r.accepted[0].composite - 53.25).abs() < 1e-3);
+        assert!((r.accepted[1].composite - 40.75).abs() < 1e-3);
+    }
+
+    #[test]
+    fn the_overlap_check_keeps_the_clip_the_selector_ranked_higher() {
+        // The rubric prefers `rubric_favorite`, but the selector scored the
+        // overlapping window higher on signals the rubric cannot see. The
+        // overlap check must keep the selector's pick.
+        let t = transcript(1500, 400);
+        let rubric_favorite = with_selector_score(cand(&t, 10_000, 70_000, good_scores()), 30.0);
+        let mut plainer = good_scores();
+        plainer.tension_or_novelty = 3;
+        let selector_favorite = with_selector_score(cand(&t, 40_000, 80_000, plainer), 45.0);
+        let r = validate(
+            vec![rubric_favorite, selector_favorite],
+            &t,
+            SRC,
+            "t".into(),
+            &[],
+            Platform::Generic,
+        );
+        assert_eq!(r.accepted.len(), 1);
+        assert!(r.accepted[0].candidate.start_ms > 30_000);
+        assert!(r.rejected[0].reasons[0].contains("overlaps"));
+    }
+
+    #[test]
+    fn a_mixed_list_ranks_by_the_rubric() {
+        // One window fell back to the local ranker and one came from a
+        // provider: the two scales differ, so the rubric measure ranks both.
+        let t = transcript(1500, 400);
+        let mut plainer = good_scores();
+        plainer.tension_or_novelty = 3;
+        let local = with_selector_score(cand(&t, 10_000, 50_000, plainer), 60.0);
+        let provider = cand(&t, 200_000, 240_000, good_scores());
+        let r = validate(
+            vec![local, provider],
+            &t,
+            SRC,
+            "t".into(),
+            &[],
+            Platform::Generic,
+        );
+        assert_eq!(r.accepted.len(), 2);
+        assert!(r.accepted[0].candidate.start_ms > 100_000);
+        assert_eq!(
+            r.accepted[1].composite,
+            ranked_score(&plainer, 40_000, Platform::Generic)
+        );
     }
 
     #[test]

@@ -57,6 +57,8 @@ const CONTRAST_CUES: &[&str] = &[
     "the opposite",
     "not what you think",
     "myth",
+    "myths",
+    "mistakes",
     "lie",
 ];
 
@@ -133,6 +135,54 @@ const HOUSEKEEPING_OR_SPONSOR_CUES: &[&str] = &[
 
 /// Upper bounds of the clip-length bands each start keeps a best end in.
 const END_BANDS: [u64; 3] = [40_000, 60_000, MAX_MS];
+
+/// Silence before a question that marks the start of a new exchange. A
+/// window stops growing there: the question belongs to the next clip, not
+/// glued onto the tail of this one.
+const NEW_QUESTION_GAP_MS: u64 = 1_000;
+
+/// True when `next` opens a new exchange after `prev`: it is a question and
+/// it follows a pause of at least [`NEW_QUESTION_GAP_MS`].
+fn opens_new_question(prev: &Sentence, next: &Sentence) -> bool {
+    let asks = next
+        .text
+        .trim_end_matches(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '”' | '’' | ')'))
+        .ends_with('?');
+    asks && next.start_ms.saturating_sub(prev.end_ms) >= NEW_QUESTION_GAP_MS
+}
+
+/// A cue list matched on word edges. Text and cues both go through
+/// [`normalize`] (lowercase, punctuation to single spaces) and are padded
+/// with a space on each side, so "lie" never hits "believe", "so" never hits
+/// "also", and "now i" never hits "know it".
+struct Cues(Vec<String>);
+
+impl Cues {
+    fn new(cues: &[&str]) -> Self {
+        Cues(
+            cues.iter()
+                .map(|c| normalize(c))
+                .filter(|c| !c.is_empty())
+                .map(|c| format!(" {c} "))
+                .collect(),
+        )
+    }
+
+    /// Any cue appears as whole words in `padded` (from [`padded_words`]).
+    fn any_in(&self, padded: &str) -> bool {
+        self.0.iter().any(|c| padded.contains(c.as_str()))
+    }
+
+    /// `padded` (from [`padded_words`]) opens on a cue's whole words.
+    fn any_opens(&self, padded: &str) -> bool {
+        self.0.iter().any(|c| padded.starts_with(c.as_str()))
+    }
+}
+
+/// Normalized text padded with one space on each side, for [`Cues`].
+fn padded_words(text: &str) -> String {
+    format!(" {} ", normalize(text))
+}
 
 /// Function words dropped from the focus prompt before keyword matching, plus
 /// the request boilerplate users naturally type ("clips about", "the part
@@ -352,6 +402,10 @@ pub fn propose(
         .map(|t| expanded_term_variants(t))
         .collect();
     let (title_terms, title_pairs) = title_terms(title);
+    let hook_starts = Cues::new(HOOK_STARTS);
+    let contrast_cues = Cues::new(CONTRAST_CUES);
+    let payoff_cues = Cues::new(PAYOFF_CUES);
+    let padded_sentences: Vec<String> = sentences.iter().map(|s| padded_words(&s.text)).collect();
 
     let mut scored: Vec<(f32, Candidate)> = Vec::new();
 
@@ -365,6 +419,13 @@ pub fn propose(
         // still place a shorter one.
         let mut best_end: [Option<(f32, usize, bool)>; END_BANDS.len()] = [None; END_BANDS.len()];
         for end_idx in start_idx..sentences.len() {
+            // A new question after a pause starts the next exchange: stop
+            // here, so one clip never glues two topics together.
+            if end_idx > start_idx
+                && opens_new_question(&sentences[end_idx - 1], &sentences[end_idx])
+            {
+                break;
+            }
             let dur = sentences[end_idx].end_ms.saturating_sub(opener.start_ms);
             if dur < MIN_MS {
                 continue;
@@ -411,7 +472,7 @@ pub fn propose(
             if closed {
                 end_score += 1.0;
             }
-            if PAYOFF_CUES.iter().any(|c| closer_lower.contains(c)) {
+            if payoff_cues.any_in(&padded_sentences[end_idx]) {
                 end_score += 1.4;
             }
             // Reward a pause after the closing sentence (natural resolution).
@@ -454,14 +515,13 @@ pub fn propose(
                 && !crate::transcribe::ends_sentence(&t.words, opener.word_start - 1);
             let vague_open = mid_sentence_open || is_vague_opener(&opener_lower);
             let pronoun_open = PRONOUN_OPENERS.contains(&first_word) || vague_open;
-            let hook = HOOK_STARTS.iter().any(|h| opener_lower.starts_with(h))
-                || opener.text.contains('?');
-            let contrast = CONTRAST_CUES.iter().any(|c| window_lower.contains(c));
-            let payoff_cue = PAYOFF_CUES.iter().any(|c| {
-                sentences[end_idx.saturating_sub(1)..=end_idx]
-                    .iter()
-                    .any(|s| s.text.to_lowercase().contains(c))
-            });
+            let hook =
+                hook_starts.any_opens(&padded_sentences[start_idx]) || opener.text.contains('?');
+            let padded_window = padded_words(&window_text);
+            let contrast = contrast_cues.any_in(&padded_window);
+            let payoff_cue = padded_sentences[end_idx.saturating_sub(1)..=end_idx]
+                .iter()
+                .any(|s| payoff_cues.any_in(s));
             let reference = REFERENCE_CUES.iter().any(|c| window_lower.contains(c));
             let has_number = window_text.chars().any(|c| c.is_ascii_digit());
             let word_count = window_text.split_whitespace().count().max(1);
@@ -651,6 +711,7 @@ pub fn propose(
                     closing_quote,
                     selection_reason,
                     scores,
+                    selector_score: Some(composite),
                 },
             ));
         }
@@ -1299,6 +1360,144 @@ mod tests {
         assert!(c.end_ms - c.start_ms <= MAX_MS);
         assert!(c.scores.self_contained >= 4);
         assert!(!c.headline.is_empty() && c.headline.len() <= 92);
+    }
+
+    #[test]
+    fn a_window_stops_at_a_new_question_after_a_pause() {
+        // Two complete exchanges, each a question after a 1.5 s pause and a
+        // ~30 s answer. Together they fit under 90 s, so without the stop
+        // the ranker glues both topics into one long clip.
+        let q1 = "Why do most new companies fail in their first two years?";
+        let a1 = [
+            "Most founders build a product before they find a real customer problem worth solving.",
+            "They spend their savings on features that nobody asked for and nobody will pay for.",
+            "The money runs out long before the market tells them what it actually wants to buy.",
+            "The fix is to talk to fifty customers before you write a single line of code.",
+            "That's why the best founders treat every early sale as a lesson about the market.",
+        ];
+        let q2 = "How should a founder pick the first market to enter?";
+        let a2 = [
+            "Pick the smallest group of buyers that has the problem badly and has money to spend.",
+            "A narrow market lets a tiny team win every deal and learn from every lost one.",
+            "Large markets look attractive on slides but they hide a hundred different customer needs.",
+            "Win one niche completely and the next niche next to it becomes much easier to enter.",
+            "That's how small teams grow into large companies without burning all their cash.",
+        ];
+        let mut script = vec![(q1, 0)];
+        script.extend(a1.iter().map(|s| (*s, 300)));
+        script.push((q2, 1_500));
+        script.extend(a2.iter().map(|s| (*s, 300)));
+        let t = transcript_from(&script);
+        let q2_start = t
+            .sentences
+            .iter()
+            .find(|s| s.text.starts_with("How should"))
+            .unwrap()
+            .start_ms;
+        let duration = t.words.last().unwrap().end_ms + 500;
+        assert!(duration < MAX_MS, "fixture must fit one glued window");
+
+        let cands = propose(&t, duration, 6, None, None, None);
+        assert!(!cands.is_empty(), "expected candidates");
+        for c in &cands {
+            assert!(
+                !(c.start_ms < q2_start && c.end_ms > q2_start),
+                "clip {}..{} joins two exchanges across the question at {}",
+                c.start_ms,
+                c.end_ms,
+                q2_start
+            );
+        }
+        // Both exchanges still get their own clip.
+        assert!(cands.iter().any(|c| c.start_ms < q2_start));
+        assert!(cands.iter().any(|c| c.start_ms >= q2_start));
+    }
+
+    #[test]
+    fn only_a_question_after_a_pause_opens_a_new_exchange() {
+        let s = |text: &str, start_ms: u64, end_ms: u64| Sentence {
+            text: text.into(),
+            start_ms,
+            end_ms,
+            word_start: 0,
+            word_end: 0,
+        };
+        let prev = s("That was the whole plan.", 0, 2_000);
+        assert!(opens_new_question(
+            &prev,
+            &s("What happened next?", 3_000, 4_000)
+        ));
+        assert!(opens_new_question(
+            &prev,
+            &s("And then what?\"", 3_000, 4_000)
+        ));
+        // A quick follow-up question inside one turn is not a new exchange.
+        assert!(!opens_new_question(
+            &prev,
+            &s("What happened next?", 2_400, 3_400)
+        ));
+        // A pause alone is not a new exchange either.
+        assert!(!opens_new_question(
+            &prev,
+            &s("Then we shipped it.", 3_000, 4_000)
+        ));
+    }
+
+    #[test]
+    fn cue_words_match_on_word_edges_only() {
+        let contrast = Cues::new(CONTRAST_CUES);
+        let payoff = Cues::new(PAYOFF_CUES);
+        let hooks = Cues::new(HOOK_STARTS);
+        let p = padded_words;
+
+        // "lie" sits inside believe, earlier, supplies and client.
+        for text in [
+            "I believe the earlier supplies went to the client.",
+            "We also lied about nothing.",
+        ] {
+            assert!(!contrast.any_in(&p(text)), "false contrast in {text:?}");
+        }
+        assert!(contrast.any_in(&p("That whole story was a lie.")));
+        assert!(contrast.any_in(&p("It looked easy, but it was not.")));
+        assert!(contrast.any_in(&p("Most of those were myths.")));
+
+        // "so" inside "also", "now i" across "know it".
+        for text in ["We also did the work.", "I know it took a long time."] {
+            assert!(!payoff.any_in(&p(text)), "false payoff in {text:?}");
+        }
+        assert!(payoff.any_in(&p("So we kept going.")));
+        assert!(payoff.any_in(&p("Now I run every launch that way.")));
+        // Curly apostrophes match the straight-quote cue.
+        assert!(payoff.any_in(&p("That’s why it worked.")));
+
+        // "what" must not open "whatever", "how" must not open "however".
+        assert!(!hooks.any_opens(&p("Whatever you do, keep going.")));
+        assert!(!hooks.any_opens(&p("However, the numbers moved.")));
+        assert!(hooks.any_opens(&p("What's the hardest part?")));
+        assert!(hooks.any_opens(&p("Here's the thing about launches.")));
+        // A cue must open the sentence, not appear later in it.
+        assert!(!hooks.any_opens(&p("I asked what went wrong.")));
+    }
+
+    #[test]
+    fn the_ranker_score_rides_on_every_candidate() {
+        let long = "Most people completely misunderstand what discipline actually is and I want to explain the real mechanics behind it because once you see it you cannot unsee it at all.";
+        let mid = "The mistake is thinking discipline is about motivation when really it is about designing your environment so the default action is the right one every single day without fail.";
+        let close = "So the lesson is simple: stop negotiating with yourself every morning and build the system once. That's why the habit finally sticks.";
+        let t = transcript_from(&[(long, 0), (mid, 400), (close, 400)]);
+        let cands = propose(
+            &t,
+            t.words.last().unwrap().end_ms + 500,
+            3,
+            None,
+            None,
+            None,
+        );
+        assert!(!cands.is_empty());
+        assert!(cands.iter().all(|c| c.selector_score.is_some()));
+        // The list leaves the ranker best first by that score.
+        let scores: Vec<f32> = cands.iter().filter_map(|c| c.selector_score).collect();
+        assert!(scores.windows(2).all(|w| w[0] >= w[1]), "{scores:?}");
     }
 
     #[test]

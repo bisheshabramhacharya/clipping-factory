@@ -534,6 +534,7 @@ pub fn parse_candidates(raw: &str) -> Result<Vec<Candidate>> {
                 context_dependency: clamp_score(s.context_dependency),
                 slop_risk: clamp_score(s.slop_risk),
             },
+            selector_score: None,
         });
     }
     Ok(out)
@@ -830,6 +831,7 @@ mod tests {
             closing_quote: "c".into(),
             selection_reason: "r".into(),
             scores: Scores::default(),
+            selector_score: None,
         }
     }
 

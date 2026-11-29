@@ -2335,6 +2335,7 @@ mod tests {
             closing_quote: words[words.len() - 5..].join(" "),
             selection_reason: "stands alone with a payoff".into(),
             scores,
+            selector_score: None,
         }
     }
 

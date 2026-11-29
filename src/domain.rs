@@ -250,6 +250,13 @@ pub struct Candidate {
     pub closing_quote: String,
     pub selection_reason: String,
     pub scores: Scores,
+    /// The selector's own ranking score, when it has one. The local ranker
+    /// sets it to its full composite: the rubric plus the signals the rubric
+    /// cannot see (focus prompt, energy, topic cohesion, title words, length
+    /// tax, end quality). The validator ranks by it when every survivor has
+    /// one, so those signals reach the final order and the Clip card.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selector_score: Option<f32>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
