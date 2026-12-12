@@ -143,33 +143,48 @@ pub fn parse_rms_lines(output: &str) -> Vec<f32> {
         .collect()
 }
 
-/// Z-score boost (0..=4) for a window's mean loudness vs the episode baseline.
-/// Only positive excursions add points; quiet windows get exactly 0.
-pub fn window_boost(profile: &EnergyProfile, start_ms: u64, end_ms: u64) -> f32 {
-    let db = &profile.per_second_db;
-    if db.len() < 2 {
-        return 0.0;
-    }
-    let mean = db.iter().sum::<f32>() / db.len() as f32;
-    let var = db.iter().map(|v| (v - mean) * (v - mean)).sum::<f32>() / db.len() as f32;
-    let std = var.sqrt();
-    if std < 1.0 {
-        return 0.0; // flat audio: no signal to exploit
-    }
+/// Compute the episode baseline once across all candidate windows. Keep the
+/// original summation order within each window, including f32 rounding.
+pub struct WindowScorer<'a> {
+    db: &'a [f32],
+    mean: f32,
+    std: f32,
+}
 
-    let lo = ((start_ms / 1000) as usize).min(db.len());
-    let hi = ((end_ms.div_ceil(1000)) as usize).min(db.len());
-    if hi <= lo {
-        return 0.0;
+impl EnergyProfile {
+    pub fn scorer(&self) -> Option<WindowScorer<'_>> {
+        let db = &self.per_second_db;
+        if db.len() < 2 {
+            return None;
+        }
+        let mean = db.iter().sum::<f32>() / db.len() as f32;
+        let var = db.iter().map(|v| (v - mean) * (v - mean)).sum::<f32>() / db.len() as f32;
+        let std = var.sqrt();
+        (std >= 1.0).then_some(WindowScorer { db, mean, std })
     }
-    let window_mean = db[lo..hi].iter().sum::<f32>() / (hi - lo) as f32;
-    let z = (window_mean - mean) / std;
-    (z.max(0.0) * 1.5).min(4.0)
+}
+
+impl WindowScorer<'_> {
+    /// Z-score boost (0..=4). Quiet windows get exactly 0.
+    pub fn boost(&self, start_ms: u64, end_ms: u64) -> f32 {
+        let lo = ((start_ms / 1000) as usize).min(self.db.len());
+        let hi = ((end_ms.div_ceil(1000)) as usize).min(self.db.len());
+        if hi <= lo {
+            return 0.0;
+        }
+        let window_mean = self.db[lo..hi].iter().sum::<f32>() / (hi - lo) as f32;
+        let z = (window_mean - self.mean) / self.std;
+        (z.max(0.0) * 1.5).min(4.0)
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn window_boost(profile: &EnergyProfile, start: u64, end: u64) -> f32 {
+        profile.scorer().map_or(0.0, |s| s.boost(start, end))
+    }
 
     // The exact stderr shape observed from this machine's ffmpeg.
     const SAMPLE: &str = "\

@@ -208,8 +208,15 @@ fn term_hits_word(term: &str, word: &str) -> bool {
     } else {
         (word, term)
     };
-    (long.starts_with(short) && short.len() >= 3)
-        || (short.len() >= 5 && long.starts_with(&short[..short.len() - 1]))
+    // Never slice the final byte off a multi-byte letter. Count letters
+    // on the non-ASCII path, keeping the common ASCII check cheap.
+    let n = if short.is_ascii() {
+        short.len()
+    } else {
+        short.chars().count()
+    };
+    (n >= 3 && long.starts_with(short))
+        || (n >= 5 && long.starts_with(&short[..short.char_indices().next_back().unwrap().0]))
 }
 
 /// Small rings of words a Focus prompt surely means together — the user
@@ -353,11 +360,39 @@ pub fn propose(
         .collect();
     let (title_terms, title_pairs) = title_terms(title);
 
+    // Adjacent candidates share most of their sentences. Normalize once,
+    // especially for the pairwise claim and headline checks.
+    let normalized: Vec<_> = sentences.iter().map(|s| normalize(&s.text)).collect();
+    let lower: Vec<_> = sentences.iter().map(|s| s.text.to_lowercase()).collect();
+    let payoff_cues: Vec<_> = lower
+        .iter()
+        .map(|text| PAYOFF_CUES.iter().any(|cue| text.contains(cue)))
+        .collect();
+    let energy = energy.and_then(|profile| profile.scorer());
+
     let mut scored: Vec<(f32, Candidate)> = Vec::new();
 
     for start_idx in 0..sentences.len() {
         let opener = &sentences[start_idx];
-        let opener_lower = opener.text.to_lowercase();
+        let opener_lower = &lower[start_idx];
+        let first_word = opener_lower.split_whitespace().next().unwrap_or("");
+        let first_word = first_word.split(['\'', '’']).next().unwrap_or(first_word);
+        // All windows with this opener fail the same validator rules. A
+        // pronoun/vague opening scores at most 3 for self-containment.
+        let mid_sentence = opener.word_start > 0
+            && !crate::transcribe::ends_sentence(&t.words, opener.word_start - 1);
+        if mid_sentence
+            || is_vague_opener(opener_lower)
+            || PRONOUN_OPENERS.contains(&first_word)
+            || crate::validate::cold_open_reason(&t.words[opener.word_start..]).is_some()
+        {
+            continue;
+        }
+        let hook =
+            HOOK_STARTS.iter().any(|h| opener_lower.starts_with(h)) || opener.text.contains('?');
+        let question_open = opener.text.contains('?')
+            || ["what", "why", "how", "who", "when"].contains(&first_word);
+        let substantive_open = is_substantive_opener(&opener.text);
 
         // Grow the window sentence by sentence; consider every end point that
         // lands in the 20–90s range and keep the best close in each length
@@ -373,7 +408,7 @@ pub fn propose(
                 break;
             }
             let closer = &sentences[end_idx];
-            let closer_lower = closer.text.to_lowercase();
+            let closer_lower = &lower[end_idx];
             // A clip must end on a finished thought: when the transcript's
             // own sentence detection says this "sentence" was split by
             // length, not punctuation, and the words resume inside a normal
@@ -411,7 +446,7 @@ pub fn propose(
             if closed {
                 end_score += 1.0;
             }
-            if PAYOFF_CUES.iter().any(|c| closer_lower.contains(c)) {
+            if payoff_cues[end_idx] {
                 end_score += 1.4;
             }
             // Reward a pause after the closing sentence (natural resolution).
@@ -445,26 +480,68 @@ pub fn propose(
             let window = &sentences[start_idx..=end_idx];
 
             // --- Feature detection -> honest rubric scores -------------------
-            let first_word = opener_lower.split_whitespace().next().unwrap_or("");
-            // "That's" and "It's" lean on context as much as "that" and "it".
-            let first_word = first_word.split(['\'', '’']).next().unwrap_or(first_word);
-            // Whisper sometimes breaks on a pause or length instead of
-            // punctuation; a window opening there starts mid-sentence.
-            let mid_sentence_open = opener.word_start > 0
-                && !crate::transcribe::ends_sentence(&t.words, opener.word_start - 1);
-            let vague_open = mid_sentence_open || is_vague_opener(&opener_lower);
-            let pronoun_open = PRONOUN_OPENERS.contains(&first_word) || vague_open;
-            let hook = HOOK_STARTS.iter().any(|h| opener_lower.starts_with(h))
-                || opener.text.contains('?');
+            // Reference-dependent windows always fail self-containment.
+            if REFERENCE_CUES.iter().any(|c| window_lower.contains(c))
+                || has_housekeeping_or_sponsor_cue(&window_lower)
+            {
+                continue;
+            }
+            let claims = &normalized[start_idx..=end_idx];
             let contrast = CONTRAST_CUES.iter().any(|c| window_lower.contains(c));
-            let payoff_cue = PAYOFF_CUES.iter().any(|c| {
-                sentences[end_idx.saturating_sub(1)..=end_idx]
-                    .iter()
-                    .any(|s| s.text.to_lowercase().contains(c))
-            });
-            let reference = REFERENCE_CUES.iter().any(|c| window_lower.contains(c));
+            let payoff_cue = payoff_cues[end_idx.saturating_sub(1)..=end_idx].contains(&true);
             let has_number = window_text.chars().any(|c| c.is_ascii_digit());
             let word_count = window_text.split_whitespace().count().max(1);
+            let filler_count = count_fillers(&window_text);
+            let filler_rate = filler_count as f32 / word_count as f32;
+            if is_filler_dominated(filler_count, filler_rate) {
+                continue;
+            }
+            let repeated_claim = has_repeated_claim(claims);
+            let exchange = has_reaction_exchange(window);
+            let absolute_claim = contains_absolute_claim(&window_lower);
+            let names = named_terms(window);
+
+            let self_contained = if hook { 5 } else { 4 };
+            let opening_strength =
+                opening_strength_tier(false, hook, question_open, absolute_claim, substantive_open);
+            let specificity =
+                specificity_tier(repeated_claim, has_number, contrast, absolute_claim, names);
+            let tension = tension_tier(exchange, contrast, question_open);
+            // A close on thanks or adjournment in the episode's tail is the
+            // wrap-up, not a payoff — and payoff <3 is a validator rejection,
+            // so the sign-off never reaches the list.
+            let payoff = if signoff(&window_lower, closer.end_ms, source_duration_ms) {
+                1
+            } else {
+                payoff_tier(repeated_claim, exchange, payoff_cue, end_score)
+            };
+            let clarity: u8 = if filler_rate > 0.12 {
+                3
+            } else if filler_rate > 0.06 {
+                4
+            } else {
+                5
+            };
+            let context_dependency = 1;
+            let slop_risk: u8 = 1; // continuous faithful excerpt, no effects
+
+            let scores = Scores {
+                self_contained,
+                opening_strength,
+                specificity,
+                tension_or_novelty: tension,
+                payoff,
+                clarity,
+                context_dependency,
+                slop_risk,
+            };
+
+            // Don't propose what the validator will reject: a doomed window
+            // would still win the overlap check against a good neighbor.
+            if !crate::validate::score_reasons(&scores).is_empty() {
+                continue;
+            }
+
             let normalized_window = normalize(&window_lower);
             let normalized_words: Vec<&str> = normalized_window.split_whitespace().collect();
             // Distinct focus terms present in the window, plus how much of the
@@ -479,10 +556,9 @@ pub fn propose(
                         .any(|term| normalized_words.iter().any(|w| term_hits_word(term, w)))
                 })
                 .count();
-            let focus_hit_sentences = window
+            let focus_hit_sentences = claims
                 .iter()
-                .filter(|s| {
-                    let normalized = normalize(&s.text);
+                .filter(|normalized| {
                     focus_variants.iter().any(|variants| {
                         variants.iter().any(|term| {
                             normalized
@@ -513,93 +589,7 @@ pub fn propose(
             } else {
                 0.0
             } + if title_phrase { 4.0 } else { 0.0 };
-            let filler_count = count_fillers(&window_text);
-            let filler_rate = filler_count as f32 / word_count as f32;
-            let question_open = opener.text.contains('?')
-                || ["what", "why", "how", "who", "when"].contains(&first_word);
-            let repeated_claim = has_repeated_claim(window);
-            let exchange = has_reaction_exchange(window);
-            let absolute_claim = contains_absolute_claim(&window_lower);
-
-            // Keep routine housekeeping, sponsor reads, and filler-heavy windows
-            // out of the candidate set before ranking can reward their length.
-            // The signal gate below remains deliberately narrow so a specific,
-            // standalone thought with no magic phrase can still be proposed.
-            if has_housekeeping_or_sponsor_cue(&window_lower)
-                || is_filler_dominated(filler_count, filler_rate)
-            {
-                continue;
-            }
-            // No cue-phrase gate: plain, substantive talk is most of a good
-            // podcast. Every window is ranked; the validator's bar decides.
-            let substantive_open = !pronoun_open && is_substantive_opener(&opener.text);
             let cohesion = topic_cohesion(&normalized_words);
-            let names = named_terms(window);
-
-            let self_contained: u8 = match (pronoun_open, reference) {
-                (false, false) => {
-                    if hook {
-                        5
-                    } else {
-                        4
-                    }
-                }
-                (true, false) => 3,
-                (_, true) => 2,
-            };
-            let opening_strength = opening_strength_tier(
-                vague_open,
-                hook,
-                question_open,
-                absolute_claim,
-                substantive_open,
-            );
-            let specificity =
-                specificity_tier(repeated_claim, has_number, contrast, absolute_claim, names);
-            let tension = tension_tier(exchange, contrast, question_open);
-            // A close on thanks or adjournment in the episode's tail is the
-            // wrap-up, not a payoff — and payoff <3 is a validator rejection,
-            // so the sign-off never reaches the list.
-            let payoff = if signoff(&window_lower, closer.end_ms, source_duration_ms) {
-                1
-            } else {
-                payoff_tier(repeated_claim, exchange, payoff_cue, end_score)
-            };
-            let clarity: u8 = if filler_rate > 0.12 {
-                3
-            } else if filler_rate > 0.06 {
-                4
-            } else {
-                5
-            };
-            let context_dependency: u8 = if reference {
-                4
-            } else if pronoun_open {
-                3
-            } else {
-                1
-            };
-            let slop_risk: u8 = 1; // continuous faithful excerpt, no effects
-
-            let scores = Scores {
-                self_contained,
-                opening_strength,
-                specificity,
-                tension_or_novelty: tension,
-                payoff,
-                clarity,
-                context_dependency,
-                slop_risk,
-            };
-
-            // Don't propose what the validator will reject: a doomed window
-            // would still win the overlap check against a good neighbor.
-            if !crate::validate::score_reasons(&scores).is_empty()
-                || crate::validate::cold_open_reason(&t.words[opener.word_start..]).is_some()
-            {
-                continue;
-            }
-
             let dur_s = (closer.end_ms - opener.start_ms) as f32 / 1000.0;
             // Rubric weights come from the validator's Composite score, so the
             // selector and the validator rank by the same measure.
@@ -610,7 +600,6 @@ pub fn propose(
                 + if repeated_claim { 4.0 } else { 0.0 }
                 + if exchange { 3.0 } else { 0.0 }
                 + if absolute_claim { 1.5 } else { 0.0 }
-                - if vague_open { 4.0 } else { 0.0 }
                 // One idea developed beats a ramble across topics.
                 + 6.0 * cohesion
                 + 0.5 * names.min(4) as f32
@@ -622,10 +611,10 @@ pub fn propose(
                 // complete exchange; fragments of one score less.
                 + complete_exchange_boost(question_open, payoff, dur_s)
                 + energy
-                    .map(|e| crate::energy::window_boost(e, opener.start_ms, closer.end_ms))
+                    .as_ref().map(|e| e.boost(opener.start_ms, closer.end_ms))
                     .unwrap_or(0.0);
 
-            let headline = make_headline(best_headline_sentence(window));
+            let headline = make_headline(best_headline_sentence(window, claims));
             let opening_quote = quote_head(&opener.text, 12);
             let closing_quote = quote_tail(&closer.text, 12);
             let mut selection_reason = make_reason(
@@ -760,19 +749,29 @@ fn is_content_word(w: &str) -> bool {
 /// Share of the window's content-word tokens whose stem recurs in it: a
 /// window that keeps returning to its subject scores high, a ramble low.
 fn topic_cohesion(words: &[&str]) -> f32 {
-    let stems: Vec<String> = words
-        .iter()
-        .filter(|w| is_content_word(w))
-        .map(|w| w.chars().take(5).collect())
-        .collect();
-    if stems.len() < 8 {
-        return 0.0;
+    let mut counts = std::collections::HashMap::<&str, usize>::new();
+    let mut total = 0;
+    let mut repeated = 0;
+    for word in words.iter().filter(|w| is_content_word(w)) {
+        let stem = word
+            .char_indices()
+            .nth(5)
+            .map_or(*word, |(i, _)| &word[..i]);
+        let count = counts.entry(stem).or_default();
+        *count += 1;
+        total += 1;
+        // The second occurrence makes both tokens repeats.
+        repeated += match *count {
+            1 => 0,
+            2 => 2,
+            _ => 1,
+        };
     }
-    let repeated = stems
-        .iter()
-        .filter(|s| stems.iter().filter(|o| o == s).count() >= 2)
-        .count();
-    repeated as f32 / stems.len() as f32
+    if total < 8 {
+        0.0
+    } else {
+        repeated as f32 / total as f32
+    }
 }
 
 /// Distinct capitalized words that aren't sentence-initial or "I": names,
@@ -834,14 +833,12 @@ fn count_fillers(text: &str) -> usize {
     count
 }
 
-fn has_repeated_claim(sentences: &[Sentence]) -> bool {
-    for (i, a) in sentences.iter().enumerate() {
-        let a = normalize(&a.text);
-        for b in sentences.iter().skip(i + 1) {
-            let b = normalize(&b.text);
-            let shorter = if a.len() <= b.len() { &a } else { &b };
-            let longer = if a.len() <= b.len() { &b } else { &a };
-            if shorter.split_whitespace().count() >= 3 && longer.contains(shorter) {
+fn has_repeated_claim(claims: &[String]) -> bool {
+    for (i, a) in claims.iter().enumerate() {
+        for b in &claims[i + 1..] {
+            let shorter = if a.len() <= b.len() { a } else { b };
+            let longer = if a.len() <= b.len() { b } else { a };
+            if shorter.split_whitespace().nth(2).is_some() && longer.contains(shorter) {
                 return true;
             }
         }
@@ -869,12 +866,13 @@ fn contains_absolute_claim(text: &str) -> bool {
     single_word_cue || normalized.contains(" no one ") || normalized.contains(" all of us ")
 }
 
-fn repeats_elsewhere(sentence: &Sentence, sentences: &[Sentence]) -> bool {
-    let claim = normalize(&sentence.text);
-    claim.split_whitespace().count() >= 3
-        && sentences
+fn repeats_elsewhere(index: usize, claims: &[String]) -> bool {
+    let claim = &claims[index];
+    claim.split_whitespace().nth(2).is_some()
+        && claims
             .iter()
-            .any(|other| !std::ptr::eq(sentence, other) && normalize(&other.text).contains(&claim))
+            .enumerate()
+            .any(|(i, other)| i != index && other.contains(claim))
 }
 
 /// Headline candidates come from the window's opening seconds. A sentence
@@ -882,22 +880,24 @@ fn repeats_elsewhere(sentence: &Sentence, sentences: &[Sentence]) -> bool {
 /// two posts the same headline.
 const HEADLINE_REACH_MS: u64 = 15_000;
 
-fn best_headline_sentence(sentences: &[Sentence]) -> &Sentence {
+fn best_headline_sentence<'a>(sentences: &'a [Sentence], claims: &[String]) -> &'a Sentence {
     let reach = sentences[0].start_ms + HEADLINE_REACH_MS;
     sentences
         .iter()
         .take(5)
-        .filter(|s| s.start_ms <= reach)
-        .max_by_key(|s| {
+        .enumerate()
+        .filter(|(_, s)| s.start_ms <= reach)
+        .max_by_key(|(i, s)| {
             let lower = s.text.to_lowercase();
             let words = s.text.split_whitespace().count();
-            let repeated = repeats_elsewhere(s, sentences) as i32;
+            let repeated = repeats_elsewhere(*i, claims) as i32;
             let absolute = contains_absolute_claim(&lower) as i32;
             let question = s.text.contains('?') as i32;
             let concise = (3..=16).contains(&words) as i32;
             repeated * 5 + absolute * 3 + question * 2 + concise
                 - is_vague_opener(&lower) as i32 * 3
         })
+        .map(|(_, s)| s)
         .unwrap_or(&sentences[0])
 }
 
@@ -1380,7 +1380,8 @@ mod tests {
             sentence("It took a long time to see how it all fit together.", 5_000),
             sentence("Why does scaling work at all?", 30_000),
         ];
-        assert!(best_headline_sentence(&window).start_ms < 30_000);
+        let claims = window.each_ref().map(|s| normalize(&s.text));
+        assert!(best_headline_sentence(&window, &claims).start_ms < 30_000);
     }
 
     #[test]
@@ -1627,6 +1628,29 @@ mod tests {
                 None
             ))
         );
+    }
+
+    #[test]
+    fn focus_stems_keep_unicode_boundaries() {
+        assert!(!term_hits_word("café", "cafeteria"));
+        assert!(term_hits_word("marché", "marches"));
+        assert!(!term_hits_word("東京", "京都"));
+    }
+
+    #[test]
+    fn cohesion_counts_tokens_including_the_first_of_each_repeated_stem() {
+        let words = [
+            "planet",
+            "planetary",
+            "planets",
+            "rocket",
+            "rockets",
+            "music",
+            "guitar",
+            "piano",
+        ];
+        assert_eq!(topic_cohesion(&words), 5.0 / 8.0);
+        assert_eq!(topic_cohesion(&words[..7]), 0.0);
     }
 
     #[test]
