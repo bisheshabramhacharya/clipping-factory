@@ -172,13 +172,20 @@ fn resolve_language(
     Ok((model, "en".into()))
 }
 
+pub struct Transcription {
+    pub transcript: Transcript,
+    pub reused: bool,
+    pub key: Option<String>,
+}
+
 pub async fn transcribe<F>(
     cfg: &Config,
+    store: &crate::store::Store,
     wav: &Path,
     language: Option<&str>,
     cancel: &CancellationToken,
     mut on_progress: F,
-) -> Result<Transcript>
+) -> Result<Transcription>
 where
     F: FnMut(f32),
 {
@@ -191,6 +198,30 @@ where
     let model_dirs =
         crate::config::model_search_dirs(&cfg.data_dir, &cwd, dirs::home_dir().as_deref());
     let (model, whisper_lang) = resolve_language(cfg, language.unwrap_or("auto"), &model_dirs)?;
+
+    let preset = dtw_preset(&model);
+    let mut key = crate::reuse::transcript_key(
+        wav,
+        &model,
+        &bin,
+        &whisper_lang,
+        preset,
+        cfg.threads,
+        cancel,
+    )
+    .await;
+    if let Some(ref fingerprint) = key {
+        if let Some(transcript) = crate::reuse::lookup(store, fingerprint, cancel).await {
+            return Ok(Transcription {
+                transcript,
+                reused: true,
+                key,
+            });
+        }
+    }
+    if cancel.is_cancelled() {
+        return Err(crate::util::cancelled());
+    }
 
     // Never let whisper write directly to a retry-visible name. A cancelled
     // process may leave a JSON prefix that looks parseable on the next run.
@@ -213,7 +244,6 @@ where
         out_prefix.to_string_lossy().into_owned(),
         "--print-progress".into(),
     ];
-    let preset = dtw_preset(&model);
     let base_args = args.clone();
     if let Some(preset) = preset {
         // whisper.cpp silently drops DTW when flash attention is on.
@@ -228,6 +258,11 @@ where
                 // Older whisper-cli builds reject `-nfa`/`--dtw`; fall back
                 // to plain token offsets rather than failing the stage.
                 tracing::warn!("whisper-cli with DTW failed, retrying without it: {e:#}");
+                // A transient alignment failure must not downgrade future projects.
+                key = None;
+                for path in &json_candidates {
+                    tokio::fs::remove_file(path).await.ok();
+                }
                 outcome = run_whisper(&bin, &base_args, cancel, &mut on_progress).await;
             }
         }
@@ -295,7 +330,11 @@ where
     for path in &json_candidates {
         tokio::fs::remove_file(path).await.ok();
     }
-    result
+    result.map(|transcript| Transcription {
+        transcript,
+        reused: false,
+        key,
+    })
 }
 
 async fn run_whisper<F>(
@@ -724,7 +763,10 @@ fn drop_hallucinated_segments(
     mut v: serde_json::Value,
     speech: Option<&[bool]>,
 ) -> (serde_json::Value, Vec<(u64, String)>) {
-    let Some(segments) = v["transcription"].as_array() else {
+    let Some(segments) = v
+        .get_mut("transcription")
+        .and_then(serde_json::Value::as_array_mut)
+    else {
         return (v, Vec::new());
     };
     let mask_usable = speech
@@ -732,9 +774,8 @@ fn drop_hallucinated_segments(
         .unwrap_or(false);
     let mut last_kept = String::new();
     let mut run = 0usize;
-    let mut kept: Vec<serde_json::Value> = Vec::with_capacity(segments.len());
     let mut dropped: Vec<(u64, String)> = Vec::new();
-    for seg in segments {
+    segments.retain(|seg| {
         let raw = seg["text"].as_str().unwrap_or("");
         let text = strip_turn_markers(raw).trim().to_string();
         let norm = crate::validate::normalize(&text);
@@ -770,13 +811,10 @@ fn drop_hallucinated_segments(
         }
         if drop && !text.is_empty() {
             dropped.push((from, text));
-            continue;
+            return false;
         }
-        kept.push(seg.clone());
-    }
-    if let Some(arr) = v["transcription"].as_array_mut() {
-        *arr = kept;
-    }
+        true
+    });
     (v, dropped)
 }
 

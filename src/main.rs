@@ -16,6 +16,7 @@ mod media;
 mod pipeline;
 mod pool;
 mod render;
+mod reuse;
 mod select;
 mod settings;
 mod state;
