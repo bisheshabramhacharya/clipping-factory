@@ -61,6 +61,7 @@
   // rank → {sig, row}: same reconciliation trick as the clip list so a
   // keep/drop toggle rebuilds only its own card.
   const candidateRowCache = {};
+  let reviewSave = null; // latest complete set of drops while a save is in flight
   let reviewBusy = false; // a render is being posted from the review screen
   let playingRank = null; // candidate rank with an open source preview
   let renderMoreOpen = false; // the render-more candidate list is expanded
@@ -466,6 +467,7 @@
     for (const key of Object.keys(clipRev)) delete clipRev[key];
     for (const key of Object.keys(clipRowCache)) delete clipRowCache[key];
     for (const key of Object.keys(candidateRowCache)) delete candidateRowCache[key];
+    reviewSave = null;
     reviewBusy = false;
     playingRank = null;
     renderMoreOpen = false;
@@ -913,7 +915,9 @@
       if (video.currentTime >= endSec - 0.05) video.pause();
     });
     box.appendChild(video);
-    requestAnimationFrame(() => video.play().catch(() => {}));
+    requestAnimationFrame(() => {
+      if (video.isConnected && playingRank === c.rank) video.play().catch(() => {});
+    });
     return box;
   }
 
@@ -950,7 +954,7 @@
     if (document.body.classList.contains("modal-open")) return;
     const t = e.target;
     if (t && (t.tagName === "INPUT" || t.tagName === "TEXTAREA" ||
-        t.tagName === "SELECT" || t.isContentEditable)) return;
+        t.tagName === "SELECT" || t.tagName === "VIDEO" || t.isContentEditable)) return;
     // Enter and Space on a focused button or link belong to that control.
     if ((e.key === "Enter" || e.key === " ") && t && t.closest && t.closest("button, a")) return;
     if (e.metaKey || e.ctrlKey || e.altKey) return;
@@ -996,6 +1000,8 @@
 
   function renderReview(p) {
     const section = $("review-state");
+    // A reconnect can replace the view while the previous save is in flight.
+    if (reviewSave) applyDrops(reviewSave.dropped);
     const all = sortedCandidates();
     const moreMode = MORE_STATUSES.has(p.status);
     const unrendered = all.filter((c) => !c.rendered);
@@ -1034,14 +1040,15 @@
       const kept = candidatesKept();
       $("review-candidates-title").textContent = "Review candidates";
       $("review-sub").textContent =
-        `Kept ${kept.length} of ${all.length} · ${view.source_name || ""}`;
+        `Kept ${kept.length} of ${all.length} · ${view.source_name || ""}` +
+        (reviewSave ? " · Saving…" : "");
       keptBtn.textContent = `Render kept (${kept.length})`;
-      keptBtn.disabled = reviewBusy || kept.length === 0;
+      keptBtn.disabled = reviewBusy || !!reviewSave || kept.length === 0;
       keptBtn.title = kept.length === 0
         ? "Keep at least one candidate to render."
         : "Frame and render the kept candidates only.";
       allBtn.textContent = "Render all";
-      allBtn.disabled = reviewBusy || all.length === 0;
+      allBtn.disabled = reviewBusy || !!reviewSave || all.length === 0;
       allBtn.title = "Frame and render every candidate — skips the review.";
     } else {
       $("review-candidates-title").textContent = "Render more candidates";
@@ -1070,7 +1077,11 @@
     for (const rank of Object.keys(candidateRowCache)) {
       if (!seen.has(Number(rank))) delete candidateRowCache[rank];
     }
-    for (const child of [...wrap.children]) if (!keptRows.has(child)) child.remove();
+    for (const child of [...wrap.children]) {
+      if (keptRows.has(child)) continue;
+      child.querySelector("video")?.pause();
+      child.remove();
+    }
     rows.forEach((row, i) => {
       const current = wrap.children[i];
       if (current !== row) wrap.insertBefore(row, current || null);
@@ -1088,37 +1099,65 @@
     renderReview(view.project);
   }
 
+  function applyDrops(dropped) {
+    const ranks = new Set(dropped);
+    for (const c of view.candidates || []) c.dropped = ranks.has(c.rank);
+  }
+
   async function toggleDropped(rank, dropped) {
+    if (reviewBusy || !view || view.project.status !== "awaiting_review") return;
     const all = view.candidates || [];
-    const next = all
-      .filter((c) => (c.rank === rank ? dropped : c.dropped))
-      .map((c) => c.rank);
-    // Optimistic flip — the POST below carries the whole set, and the
-    // server's answer is what the cards settle on.
     const target = all.find((c) => c.rank === rank);
-    if (target) target.dropped = dropped;
+    if (!target || target.dropped === dropped) return;
+    target.dropped = dropped;
+    const next = all.filter((c) => c.dropped).map((c) => c.rank);
+    // Each write replaces all decisions. Allow one request at a time and
+    // coalesce rapid edits into the latest set, even across a reconnect.
+    if (reviewSave) {
+      reviewSave.dropped = next;
+      renderReview(view.project);
+      return;
+    }
+    const save = { id: projectId, dropped: next };
+    reviewSave = save;
     renderReview(view.project);
     try {
-      const res = await requestJson(
-        apiPath("projects", projectId, "review"),
-        {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ dropped: next }),
-        },
-        "Couldn't save the review."
-      );
-      const serverDrops = new Set(res.dropped || []);
-      for (const c of all) c.dropped = serverDrops.has(c.rank);
-      renderReview(view.project);
+      for (;;) {
+        const sent = save.dropped;
+        const res = await requestJson(
+          apiPath("projects", save.id, "review"),
+          {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ dropped: sent }),
+          },
+          "Couldn't save the review."
+        );
+        if (sent !== save.dropped) continue;
+        if (reviewSave === save) {
+          view.project.review_drops = res.dropped || [];
+          applyDrops(view.project.review_drops);
+        }
+        break;
+      }
     } catch (err) {
-      showActionMessage(err.message);
-      refetch();
+      if (reviewSave === save) {
+        showActionMessage(err.message);
+        applyDrops(view.project.review_drops || []);
+        reviewSave = null;
+        renderReview(view.project);
+        await refetch();
+      }
+    } finally {
+      if (reviewSave === save) {
+        reviewSave = null;
+        if (view) renderReview(view.project);
+      }
     }
   }
 
   async function postRender(ranks) {
-    if (reviewBusy || !ranks.length) return;
+    if (reviewBusy || reviewSave || !ranks.length) return;
     reviewBusy = true;
     renderReview(view.project);
     try {
