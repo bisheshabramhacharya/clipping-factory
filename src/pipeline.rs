@@ -195,7 +195,6 @@ pub async fn retry(state: AppState, id: String) -> Result<(), String> {
 /// second of rendered output for layout/render), from observed stage runtimes
 /// on a mid-range CPU. These set the *weights* of the overall bar; the per
 /// stage fraction is always measured, never modelled.
-const INSPECT_PER_SRC_S: f64 = 0.02; // scdet scan ≈ 50× realtime
 const EXTRACT_PER_SRC_S: f64 = 0.012; // audio decode ≈ 80× realtime
 const TRANSCRIBE_PER_SRC_S: f64 = 0.35; // whisper.cpp base ≈ 3× realtime
 const ANALYZE_PER_OUT_S: f64 = 0.8; // frame sampling + face detect
@@ -284,7 +283,7 @@ impl ProgressModel {
         let src_s = self.source_ms.unwrap_or(0) as f64 / 1000.0;
         let out_s = self.expected_output_s();
         match stage {
-            "inspecting" => 1.0 + src_s * INSPECT_PER_SRC_S,
+            "inspecting" => 1.0, // metadata and decoder checks only
             "extracting_audio" => src_s * EXTRACT_PER_SRC_S,
             "transcribing" => src_s * TRANSCRIBE_PER_SRC_S,
             "selecting_candidates" => {
@@ -308,7 +307,7 @@ impl ProgressModel {
             "rendering" => {
                 out_s * RENDER_PER_OUT_S + self.clip_count.max(1) as f64 * RENDER_PER_CLIP_S
             }
-            _ => 1.0,
+            _ => 0.0, // an unknown stage contributes no work
         }
     }
 
@@ -667,7 +666,7 @@ async fn run(
             .unwrap_or_else(|| "source.mp4".into());
         stage!("inspecting", {
             match crate::media::probe(cfg, &src, &source_name, &ctx.cancel).await {
-                Ok(mut info) => {
+                Ok(info) => {
                     let detail = format!(
                         "{}×{} · {} · {}/{}",
                         info.width,
@@ -676,45 +675,15 @@ async fn run(
                         info.video_codec,
                         info.audio_codec
                     );
-                    // Scene detection is the slow half of inspection: the
-                    // scdet scan reports real decode progress, so a 3-hour
-                    // source shows a proportionally slower bar than a clip.
-                    let mut prog = ctx.progress_fn("inspecting");
-                    prog(0.05, Some("Scanning for scene boundaries".into()));
-                    // Scene detection is advisory like the energy profile: a
-                    // failed pass degrades to no boundaries — but a
-                    // cancellation must still fail the stage.
-                    match crate::media::scene_boundaries(
-                        cfg,
-                        &src,
-                        info.duration_ms,
-                        &ctx.cancel,
-                        |pct| prog(0.05 + pct * 0.95, None),
-                    )
-                    .await
-                    {
-                        Ok(boundaries) => {
-                            info.scene_boundaries_ms = boundaries;
-                            ctx.model.lock().unwrap().set_source(&info);
-                            p.source = Some(info);
-                            Ok(detail)
-                        }
-                        Err(e) if is_cancelled(&e, &ctx.cancel) => Err(e),
-                        Err(e) => {
-                            tracing::warn!(
-                                "scene detection failed; continuing without boundaries: {e:#}"
-                            );
-                            ctx.model.lock().unwrap().set_source(&info);
-                            p.source = Some(info);
-                            Ok(detail)
-                        }
-                    }
+                    ctx.model.lock().unwrap().set_source(&info);
+                    p.source = Some(info);
+                    Ok(detail)
                 }
                 Err(e) => Err(e),
             }
         });
     }
-    let source = p.source.clone().expect("source set after inspect");
+    let mut source = p.source.clone().expect("source set after inspect");
 
     let transcript_exists = store.transcript_path(&id).is_file();
 
@@ -768,22 +737,88 @@ async fn run(
         let language = p.language.clone();
         let mut prog = ctx.progress_fn("transcribing");
         stage!("transcribing", {
-            // Both readers share the finalized WAV. Join them before removing it.
-            // A failed energy probe is advisory, but a cancelled run commits nothing.
-            let (result, energy) = tokio::join!(
-                crate::transcribe::transcribe(
+            // Scene guards are only needed by validation. Run the scan
+            // alongside Whisper, with a single progress bar for both readers.
+            let progress = Mutex::new((0.0_f32, 0.0_f32, &mut prog));
+            let report = |speech: bool, pct: f32| {
+                let mut guard = progress.lock().unwrap();
+                let (audio, video, emit) = &mut *guard;
+                if speech {
+                    *audio = pct;
+                } else {
+                    *video = pct;
+                }
+                let detail = if *video < 1.0 {
+                    Some("Scanning for scene boundaries".into())
+                } else {
+                    None
+                };
+                emit(*audio * 0.9 + *video * 0.1, detail);
+            };
+            let scan = async {
+                if is_caption_only(source.duration_ms) {
+                    report(false, 1.0);
+                    return Ok((Vec::new(), None, false));
+                }
+                let key = crate::reuse::scene_key(store, &id, &cfg.ffmpeg, &ctx.cancel).await;
+                if let Some(ref fingerprint) = key {
+                    if let Some(cuts) = crate::reuse::scenes(store, fingerprint, &ctx.cancel).await
+                    {
+                        report(false, 1.0);
+                        return Ok((cuts, key, true));
+                    }
+                }
+                let result = crate::media::scene_boundaries(
+                    cfg,
+                    &src,
+                    source.duration_ms,
+                    &ctx.cancel,
+                    |pct| report(false, pct),
+                )
+                .await;
+                report(false, 1.0);
+                match result {
+                    Ok(cuts) => Ok((cuts, key, false)),
+                    Err(e) if is_cancelled(&e, &ctx.cancel) => Err(e),
+                    Err(e) => {
+                        tracing::warn!(
+                            "Scene detection failed; continuing without boundaries: {e:#}"
+                        );
+                        Ok((Vec::new(), None, false))
+                    }
+                }
+            };
+            let speech = async {
+                let result = crate::transcribe::transcribe(
                     cfg,
                     store,
                     &wav,
                     language.as_deref(),
                     &ctx.cancel,
-                    |pct| prog(pct, None),
-                ),
-                crate::energy::measure(cfg, &wav, &ctx.cancel)
-            );
-            match result {
+                    |pct| report(true, pct),
+                )
+                .await?;
+                report(true, 1.0);
+                Ok(result)
+            };
+            let energy = async { Ok(crate::energy::measure(cfg, &wav, &ctx.cancel).await) };
+            match tokio::try_join!(speech, scan, energy) {
                 _ if ctx.cancel.is_cancelled() => Err(crate::util::cancelled()),
-                Ok(result) => {
+                Ok((result, (cuts, scene_key, reused_scenes), energy)) => {
+                    source.scene_boundaries_ms = cuts;
+                    p.source = Some(source.clone());
+                    // A retry that sees transcript.json skips this stage, so
+                    // persist the guard boundaries before publishing that file.
+                    store.save_project(&p).await?;
+                    if let Some(key) = scene_key {
+                        crate::reuse::remember_scenes(
+                            store,
+                            &id,
+                            &key,
+                            &source.scene_boundaries_ms,
+                        )
+                        .await;
+                    }
                     let t = result.transcript;
                     if let Ok(profile) = energy {
                         let _ = store.save_energy(&id, &profile).await;
@@ -804,10 +839,11 @@ async fn run(
                     }
                     let lang = crate::transcribe::language_name(&t.language)
                         .unwrap_or(t.language.as_str());
-                    let prefix = if result.reused {
-                        "Reused matching transcript · "
-                    } else {
-                        ""
+                    let prefix = match (result.reused, reused_scenes) {
+                        (true, true) => "Reused matching transcript and scene scan · ",
+                        (true, false) => "Reused matching transcript · ",
+                        (false, true) => "Reused scene scan · ",
+                        _ => "",
                     };
                     Ok(format!(
                         "{prefix}{} words · {} · avg confidence {:.0}%",

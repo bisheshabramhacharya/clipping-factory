@@ -269,10 +269,16 @@ impl Config {
                 .await
                 .is_ok()
         };
+        let (ffmpeg_ok, ffmpeg_ass, ffprobe_ok, disk_free_gb) = tokio::join!(
+            version_ok(self.ffmpeg.clone()),
+            crate::util::ffmpeg_has_ass(&self.ffmpeg),
+            version_ok(self.ffprobe.clone()),
+            crate::util::disk_free_gb(&self.data_dir),
+        );
         SetupProbe {
-            ffmpeg_ok: version_ok(self.ffmpeg.clone()).await,
-            ffmpeg_ass: crate::util::ffmpeg_has_ass(&self.ffmpeg).await,
-            ffprobe_ok: version_ok(self.ffprobe.clone()).await,
+            ffmpeg_ok,
+            ffmpeg_ass,
+            ffprobe_ok,
             model_mb: self
                 .whisper_model
                 .as_ref()
@@ -283,7 +289,7 @@ impl Config {
                 .as_deref()
                 .map(model_is_multilingual)
                 .unwrap_or(false),
-            disk_free_gb: crate::util::disk_free_gb(&self.data_dir).await,
+            disk_free_gb,
         }
     }
 }

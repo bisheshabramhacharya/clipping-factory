@@ -147,7 +147,7 @@ pub(crate) fn out_time_fraction(line: &str, dur_us: f64) -> Option<f32> {
     (dur_us > 0.0).then(|| (us / dur_us).clamp(0.0, 1.0) as f32)
 }
 
-/// Detect scene-boundary timestamps once per Source during inspection.
+/// Detect scene-boundary timestamps once per Source before validation.
 ///
 /// Runs ffmpeg `scdet` over a downscaled copy of the video — cheap enough
 /// for a multi-hour source yet still catches the hard cuts and crossfades a
