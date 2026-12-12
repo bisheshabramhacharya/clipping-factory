@@ -1,4 +1,4 @@
-//! Reuse only a completed transcript from another local project. The marker
+//! Reuse completed transcript and scene analysis from local projects. Each marker
 //! holds two fingerprints, never speech, paths, or a second copy of the text.
 //! Deleting a project also removes its entry. A miss always runs Whisper.
 use crate::domain::Transcript;
@@ -112,9 +112,129 @@ pub async fn lookup(store: &Store, key: &str, cancel: &CancellationToken) -> Opt
     None
 }
 
+// Scene guards depend on video bytes, even when two uploads share audio.
+// Keep the scan result in its existing location in project.json.
+pub async fn scene_key(
+    store: &Store,
+    id: &str,
+    ffmpeg: &str,
+    cancel: &CancellationToken,
+) -> Option<String> {
+    let source = tokio::fs::read(store.project_dir(id).join("source.sha256"))
+        .await
+        .ok()?;
+    if source.len() != SHA256.output_len() {
+        return None;
+    }
+    let bin = crate::util::which(ffmpeg)?;
+    let cancel = cancel.clone();
+    tokio::task::spawn_blocking(move || {
+        let mut hash = Context::new(&SHA256);
+        hash.update(b"scdet-v1/scale=320:-2");
+        hash.update(&source);
+        hash.update(hash_file(&bin, &cancel)?.as_ref());
+        Some(hex(hash.finish()))
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
+fn scene_checksum(cuts: &[u64]) -> String {
+    let mut hash = Context::new(&SHA256);
+    for ms in cuts {
+        hash.update(&ms.to_le_bytes());
+    }
+    hex(hash.finish())
+}
+
+pub async fn remember_scenes(store: &Store, id: &str, key: &str, cuts: &[u64]) {
+    let marker = format!("{key}\n{}", scene_checksum(cuts));
+    let _ = crate::util::atomic_write_bytes(
+        &store.project_dir(id).join("scenes.sha256"),
+        marker.as_bytes(),
+    )
+    .await;
+}
+
+pub async fn scenes(store: &Store, key: &str, cancel: &CancellationToken) -> Option<Vec<u64>> {
+    for id in store.project_ids().await {
+        if cancel.is_cancelled() {
+            return None;
+        }
+        if !crate::util::is_short_id(&id) {
+            continue;
+        }
+        let Ok(marker) =
+            tokio::fs::read_to_string(store.project_dir(&id).join("scenes.sha256")).await
+        else {
+            continue;
+        };
+        let Some((saved, checksum)) = marker.split_once('\n') else {
+            continue;
+        };
+        if saved != key {
+            continue;
+        }
+        let Some(info) = store.load_project(&id).await.ok().and_then(|p| p.source) else {
+            continue;
+        };
+        if scene_checksum(&info.scene_boundaries_ms) == checksum {
+            return Some(info.scene_boundaries_ms);
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn scene_reuse_requires_a_successful_scan_and_the_same_video_and_decoder() {
+        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let store = Store::new(&dir);
+        let id = "abcde12345";
+        store.create_dirs(id).await.unwrap();
+        let cancel = CancellationToken::new();
+        let bin = dir.join("decoder");
+        let ffmpeg = bin.to_str().unwrap();
+        std::fs::write(&bin, b"ffmpeg").unwrap();
+        let digest = store.project_dir(id).join("source.sha256");
+        assert!(scene_key(&store, id, ffmpeg, &cancel).await.is_none());
+        std::fs::write(&digest, [1u8; 32]).unwrap();
+        let key = scene_key(&store, id, ffmpeg, &cancel).await.unwrap();
+        let mut project = crate::domain::Project::new(id.into(), store.source_path(id));
+        project.source = Some(crate::domain::SourceInfo {
+            filename: "same.mp4".into(),
+            width: 1280,
+            height: 720,
+            duration_ms: 60_000,
+            video_codec: "h264".into(),
+            audio_codec: "aac".into(),
+            size_bytes: 1234,
+            fps: 30.0,
+            scene_boundaries_ms: vec![1050, 6200],
+        });
+        store.save_project(&project).await.unwrap();
+        assert!(scenes(&store, &key, &cancel).await.is_none());
+        remember_scenes(&store, id, &key, &[1050, 6200]).await;
+        assert_eq!(scenes(&store, &key, &cancel).await.unwrap(), [1050, 6200]);
+        std::fs::write(&digest, [2u8; 32]).unwrap();
+        assert_ne!(scene_key(&store, id, ffmpeg, &cancel).await.unwrap(), key);
+        std::fs::write(&digest, [1u8; 32]).unwrap();
+        std::fs::write(&bin, b"new version").unwrap();
+        assert_ne!(scene_key(&store, id, ffmpeg, &cancel).await.unwrap(), key);
+        project.source.as_mut().unwrap().scene_boundaries_ms.clear();
+        store.save_project(&project).await.unwrap();
+        assert!(scenes(&store, &key, &cancel).await.is_none());
+        remember_scenes(&store, id, &key, &[]).await;
+        assert_eq!(
+            scenes(&store, &key, &cancel).await.unwrap(),
+            Vec::<u64>::new()
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[tokio::test]
     async fn key_follows_bytes_and_resolved_options() {

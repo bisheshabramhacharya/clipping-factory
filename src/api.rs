@@ -530,9 +530,12 @@ async fn receive_upload(
         }
         // Stream to disk without buffering the whole video in memory (PRD §7.2).
         let upload_temp = crate::util::unique_temp_path(&dest);
-        let mut file = tokio::fs::File::create(&upload_temp)
+        let file = tokio::fs::File::create(&upload_temp)
             .await
             .map_err(|e| ApiError::from(anyhow::Error::from(e)))?;
+        // Coalesce small multipart chunks without buffering a whole episode.
+        let mut file = tokio::io::BufWriter::with_capacity(256 * 1024, file);
+        let mut hash = ring::digest::Context::new(&ring::digest::SHA256);
         while let Some(chunk) = field
             .chunk()
             .await
@@ -545,6 +548,7 @@ async fn receive_upload(
                 ));
             }
             wrote_bytes = next_size;
+            hash.update(&chunk);
             file.write_all(&chunk)
                 .await
                 .map_err(|e| ApiError::from(anyhow::Error::from(e)))?;
@@ -555,6 +559,12 @@ async fn receive_upload(
         crate::util::promote_atomic(&upload_temp, &dest)
             .await
             .map_err(ApiError::from)?;
+        // A missing fingerprint only disables reuse. Never fail the upload.
+        let _ = crate::util::atomic_write_bytes(
+            &state.store.project_dir(id).join("source.sha256"),
+            hash.finish().as_ref(),
+        )
+        .await;
     }
 
     if wrote_bytes == 0 {
@@ -1586,8 +1596,9 @@ async fn serve_video(
         );
     }
     builder
-        .body(axum::body::Body::from_stream(ReaderStream::new(
+        .body(axum::body::Body::from_stream(ReaderStream::with_capacity(
             file.take(read_len),
+            128 * 1024,
         )))
         .map_err(|e| ApiError::from(anyhow::Error::from(e)))
 }
@@ -2054,6 +2065,12 @@ mod tests {
             file_bytes.len() as u64
         );
 
+        assert_eq!(
+            tokio::fs::read(state.store.project_dir(&id).join("source.sha256"))
+                .await
+                .unwrap(),
+            ring::digest::digest(&ring::digest::SHA256, &file_bytes).as_ref()
+        );
         let oversized_id = crate::util::short_id();
         let oversized = format!(
             "--{boundary}\r\nContent-Disposition: form-data; name=\"caption_style\"\r\n\r\n{}\r\n--{boundary}--\r\n",
