@@ -768,21 +768,31 @@ async fn run(
         let language = p.language.clone();
         let mut prog = ctx.progress_fn("transcribing");
         stage!("transcribing", {
-            match crate::transcribe::transcribe(
-                cfg,
-                &wav,
-                language.as_deref(),
-                &ctx.cancel,
-                |pct| prog(pct, None),
-            )
-            .await
-            {
-                Ok(t) => {
-                    store.save_transcript(&id, &t).await?;
-                    // Energy profile is advisory: measure before the WAV is
-                    // deleted (PRD §13), but never fail the stage on it.
-                    if let Ok(profile) = crate::energy::measure(cfg, &wav, &ctx.cancel).await {
+            // Both readers share the finalized WAV. Join them before removing it.
+            // A failed energy probe is advisory, but a cancelled run commits nothing.
+            let (result, energy) = tokio::join!(
+                crate::transcribe::transcribe(
+                    cfg,
+                    store,
+                    &wav,
+                    language.as_deref(),
+                    &ctx.cancel,
+                    |pct| prog(pct, None),
+                ),
+                crate::energy::measure(cfg, &wav, &ctx.cancel)
+            );
+            match result {
+                _ if ctx.cancel.is_cancelled() => Err(crate::util::cancelled()),
+                Ok(result) => {
+                    let t = result.transcript;
+                    if let Ok(profile) = energy {
                         let _ = store.save_energy(&id, &profile).await;
+                    }
+                    store.save_transcript(&id, &t).await?;
+                    if let Some(key) = result.key {
+                        if let Err(e) = crate::reuse::remember(store, &id, &key, &t).await {
+                            tracing::warn!("Could not save transcript fingerprint: {e:#}");
+                        }
                     }
                     // PRD §13: delete temporary audio after successful transcription.
                     tokio::fs::remove_file(&wav).await.ok();
@@ -794,8 +804,13 @@ async fn run(
                     }
                     let lang = crate::transcribe::language_name(&t.language)
                         .unwrap_or(t.language.as_str());
+                    let prefix = if result.reused {
+                        "Reused matching transcript · "
+                    } else {
+                        ""
+                    };
                     Ok(format!(
-                        "{} words · {} · avg confidence {:.0}%",
+                        "{prefix}{} words · {} · avg confidence {:.0}%",
                         t.words.len(),
                         lang,
                         t.avg_confidence * 100.0

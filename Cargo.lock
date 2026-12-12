@@ -186,6 +186,7 @@ dependencies = [
  "futures",
  "image",
  "reqwest",
+ "ring",
  "rustface",
  "serde",
  "serde_json",
