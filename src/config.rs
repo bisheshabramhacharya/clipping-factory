@@ -123,12 +123,23 @@ pub fn find_multilingual_model(dirs: &[PathBuf]) -> Option<PathBuf> {
     find_model(dirs, MULTILINGUAL_MODELS)
 }
 
-/// whisper.cpp ships English-only weights as `ggml-*.en.bin`.
+/// Both language selection and DTW use the unquantized model name.
+pub(crate) fn whisper_model_stem(model: &Path) -> Option<String> {
+    let name = model.file_name()?.to_str()?.to_ascii_lowercase();
+    let stem = name.strip_suffix(".bin")?;
+    let stem = match stem.rsplit_once('-') {
+        Some((head, q))
+            if q.starts_with('q') && q[1..].starts_with(|c: char| c.is_ascii_digit()) =>
+        {
+            head
+        }
+        _ => stem,
+    };
+    Some(stem.to_owned())
+}
+
 pub fn model_is_multilingual(model: &Path) -> bool {
-    model
-        .file_name()
-        .map(|name| !name.to_string_lossy().ends_with(".en.bin"))
-        .unwrap_or(true)
+    !whisper_model_stem(model).is_some_and(|stem| stem.ends_with(".en"))
 }
 
 impl Config {
@@ -311,6 +322,9 @@ mod tests {
     #[test]
     fn en_only_names_detect_english_only_models() {
         assert!(!model_is_multilingual(Path::new("models/ggml-base.en.bin")));
+        assert!(!model_is_multilingual(Path::new("ggml-small.en-q5_1.bin")));
+        assert!(!model_is_multilingual(Path::new("GGML-BASE.EN-Q8_0.BIN")));
+        assert!(model_is_multilingual(Path::new("ggml-small-q5_1.bin")));
         assert!(model_is_multilingual(Path::new("models/ggml-base.bin")));
         assert!(model_is_multilingual(Path::new("models/ggml-large-v3.bin")));
     }

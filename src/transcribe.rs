@@ -362,17 +362,8 @@ where
 /// (`ggml-base.en.bin` → `base.en`, `ggml-large-v3-turbo-q5_0.bin` →
 /// `large.v3.turbo`). `None` for names whisper.cpp has no preset for.
 fn dtw_preset(model: &Path) -> Option<&'static str> {
-    let name = model.file_name()?.to_str()?.to_ascii_lowercase();
-    let stem = name.strip_prefix("ggml-")?.strip_suffix(".bin")?;
-    // Quantized weights keep the same heads: drop a `-q5_0`-style suffix.
-    let stem = match stem.rsplit_once('-') {
-        Some((head, q))
-            if q.starts_with('q') && q[1..].starts_with(|c: char| c.is_ascii_digit()) =>
-        {
-            head
-        }
-        _ => stem,
-    };
+    let stem = crate::config::whisper_model_stem(model)?;
+    let stem = stem.strip_prefix("ggml-")?;
     const PRESETS: &[(&str, &str)] = &[
         ("tiny", "tiny"),
         ("tiny.en", "tiny.en"),
@@ -566,6 +557,26 @@ fn parse_token_words(segments: &[serde_json::Value]) -> Vec<TokenWord> {
     let mut last_dtw: Option<u64> = None;
 
     for segment in segments {
+        // Whisper often splits these labels into several lexical tokens,
+        // e.g. "[", "BL", "ANK", "_", "AUDIO", "]". Match the whole
+        // segment so a spoken sentence mentioning music still survives.
+        let label = segment["text"].as_str().unwrap_or("").trim();
+        if matches!(label.as_bytes().first(), Some(b'[' | b'('))
+            && matches!(
+                label.to_ascii_lowercase().as_str(),
+                "[blank_audio]"
+                    | "[music]"
+                    | "(music)"
+                    | "[applause]"
+                    | "(applause)"
+                    | "[laughter]"
+                    | "(laughter)"
+                    | "[silence]"
+                    | "(silence)"
+            )
+        {
+            continue;
+        }
         let mut pending: Option<PendingWord> = None;
         // Non-lexical symbols before the next word (¿, ¡, quotes, dashes) —
         // attached to the word they open so captions keep them.
@@ -687,23 +698,31 @@ const LAST_WORD_MS: u64 = 800;
 /// DTW timing: each onset is its token's stamp minus a calibrated lead, and
 /// each word ends at the next onset unless the audio goes silent first.
 fn dtw_timing(words: Vec<TokenWord>, calib: Calibration, speech: Option<&[bool]>) -> Vec<Word> {
-    let mut out: Vec<Word> = Vec::with_capacity(words.len());
-    for tw in words {
-        let at = tw.dtw_ms.unwrap_or(tw.word.start_ms);
-        let gap = tw
-            .prev_dtw_ms
-            .map(|prev| at.saturating_sub(prev))
-            .unwrap_or(calib.lead_cap_ms);
-        let lead = ((gap as f64 * calib.lead_frac) as u64).min(calib.lead_cap_ms);
-        let mut start_ms = at.saturating_sub(lead);
-        if let Some(prev) = out.last() {
-            start_ms = start_ms.max(prev.start_ms + MIN_ONSET_GAP_MS);
-        }
+    // An occasional missing stamp should only affect that word. Walk back
+    // first to reserve room before the next good onset. Interpolated offsets
+    // can be far too late and must not drag the rest of the sentence along.
+    let mut out = Vec::with_capacity(words.len());
+    let mut latest = u64::MAX;
+    for tw in words.into_iter().rev() {
+        let start_ms = if let Some(at) = tw.dtw_ms {
+            let gap = tw
+                .prev_dtw_ms
+                .map(|prev| at.saturating_sub(prev))
+                .unwrap_or(calib.lead_cap_ms);
+            let lead = ((gap as f64 * calib.lead_frac) as u64).min(calib.lead_cap_ms);
+            at.saturating_sub(lead)
+        } else {
+            tw.word.start_ms.min(latest)
+        };
+        latest = start_ms.saturating_sub(MIN_ONSET_GAP_MS);
         out.push(Word {
             start_ms,
-            end_ms: start_ms,
             ..tw.word
         });
+    }
+    out.reverse();
+    for i in 1..out.len() {
+        out[i].start_ms = out[i].start_ms.max(out[i - 1].start_ms + MIN_ONSET_GAP_MS);
     }
     for i in 0..out.len() {
         let start = out[i].start_ms;
@@ -830,7 +849,7 @@ fn parse_words(
     let token_words = parse_token_words(segments);
     if !token_words.is_empty() {
         return match calib {
-            Some(calib) if token_words.iter().all(|w| w.dtw_ms.is_some()) => {
+            Some(calib) if token_words.iter().any(|w| w.dtw_ms.is_some()) => {
                 dtw_timing(token_words, calib, speech)
             }
             _ => offset_timing(token_words),
@@ -1362,6 +1381,44 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![(100, 400), (400, 800)]
         );
+    }
+
+    #[test]
+    fn sparse_alignment_preserves_good_onsets_around_missing_tokens() {
+        let parsed = serde_json::json!({"transcription": [{"tokens": [
+            dtw_tok(" One", 0, 0, 100),
+            dtw_tok(" two", 5000, 5100, -1),
+            dtw_tok(" three", 5100, 5200, -1),
+            dtw_tok(" four", 5200, 5300, 200),
+            dtw_tok(" five", 5300, 5400, 240),
+        ]}]});
+        let words = parse_words(&parsed, Some(calibration("base.en")), None);
+        assert_eq!(
+            words.iter().map(|w| w.start_ms).collect::<Vec<_>>(),
+            [880, 1760, 1800, 1840, 2240]
+        );
+        assert!(words.windows(2).all(|w| w[0].end_ms <= w[1].start_ms));
+    }
+
+    #[test]
+    fn split_non_speech_labels_do_not_become_words() {
+        let parsed = serde_json::json!({"transcription": [
+            {"text": " [BLANK_AUDIO]", "tokens": [
+                dtw_tok(" [", 0, 100, 0), dtw_tok("BLANK", 100, 300, 10),
+                dtw_tok("_AUDIO", 300, 500, 20), dtw_tok("]", 500, 600, 30)
+            ]},
+            {"text": " Music matters.", "tokens": [
+                dtw_tok(" Music", 1000, 1200, 100), dtw_tok(" matters.", 1200, 1500, 120)
+            ]}
+        ]});
+        let words = parse_words(&parsed, Some(calibration("base.en")), None);
+        assert_eq!(
+            words.iter().map(|w| w.text.as_str()).collect::<Vec<_>>(),
+            ["Music", "matters."]
+        );
+        let mut silence = parsed;
+        silence["transcription"].as_array_mut().unwrap().pop();
+        assert!(parse_words(&silence, None, None).is_empty());
     }
 
     #[test]

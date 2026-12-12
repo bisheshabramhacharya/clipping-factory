@@ -41,7 +41,7 @@ pub async fn transcript_key(
     let files = [wav.to_owned(), model.to_owned(), bin.to_owned()];
     let cancel = cancel.clone();
     // Bump this version whenever decoding, alignment or parsing changes.
-    let options = format!("transcript-v1/{language}/{preset:?}/{threads}");
+    let options = format!("transcript-v2/{language}/{preset:?}/{threads}");
     tokio::task::spawn_blocking(move || {
         let mut hash = Context::new(&SHA256);
         hash.update(options.as_bytes());
